@@ -38,33 +38,54 @@ coverage of joint booking races; the remaining acceptance work is listed below.
 
 ## Shared-service implementation
 
-SharedServiceActivationService requires the owner, opens a transaction and acquires
-B's ICatalogServiceLock for the shared service before reading linked employees.
-PostgresCatalogServiceLock uses a transaction-scoped advisory key in a separate
-catalogue namespace. Offering creation takes that gate before the employee lock;
-price/duration updates of existing offerings retain their employee lock only.
+SharedServiceActivationService requires the owner and uses B's unchanged
+transaction-scoped ICatalogServiceLock. Offering creation takes the same gate
+before the employee lock; updates of existing terms retain their employee lock.
 
-The service reloads the shared entity and treats an unchanged status as a no-op.
-For a change it collects all linked staff IDs, including inactive employees and
-inactive offerings, and sorts them with one deterministic ordering. Deactivation
-publishes all affected staff versions in a separate DI scope/context before taking
-any employee lock. Reactivation publishes no invalidation. Ordered employee locks,
-a fresh owner check and a service reload precede the final status write and commit.
-No offering flags or booking snapshots are cascaded or rewritten.
+Deactivation uses a membership/publication loop:
 
+1. Begin a read transaction, acquire the shared-service gate, check the owner,
+   reload the service, and return a no-op if its flag already matches the target.
+2. Read all linked staff IDs, including inactive employees and offerings, in one
+   deterministic order. Find IDs not yet invalidated by this request.
+3. If any are missing, dispose the read transaction and service gate, then publish
+   their staff versions through the same scoped coordination repository/context.
+   These increments run without an active transaction and commit independently.
+4. Reacquire the gate and reload both the flag and membership. A new offering may
+   have been created during publication; publish any newly linked staff and retry.
+5. Once every current link is covered, retain the gate, take the ordered employee
+   locks, recheck the owner, reload the service, change only its flag, and commit.
+
+Reactivation needs no invalidation and completes in one gated transaction. No
+individual offering flag or accepted booking snapshot is cascaded or rewritten.
+An already matching flag publishes no versions when first observed under the gate.
+Concurrent authorized deactivations may each publish before one observes the other's
+committed status; conservative invalidations can therefore outlive a no-op, just as
+published versions intentionally survive failed or cancelled mutations in A's contract.
 The singleton business version is unchanged. Staff-version granularity can also
-invalidate in-flight bookings for other services of an affected employee. Published
-versions intentionally survive a failed mutation, following A's existing contract.
-A deactivation waiting behind an earlier catalogue gate holder publishes only after
-obtaining that gate; this serializes mutations, rather than promising that every
-API invocation wins against a booking already holding final coordination locks.
+invalidate in-flight bookings for other services of an affected employee.
+
+The original second-scope publication held the mutation connection/gate while trying
+to rent another connection. A real Max Pool Size=1 regression reproduced Npgsql pool
+exhaustion. Publication now needs only the current context's connection and occurs
+outside the service gate/transaction. This removes that nested pool dependency while
+preserving publication before any employee lock. A booking already holding its final
+coordination locks may commit before a subsequent publication.
 
 SharedServiceActivationTests covers owner access, version scope, inactive links,
-no-op/reactivation, cached entities, rollback and booking preservation. Its membership
-race observes the exact blocked PostgreSQL backend before releasing the service
-gate, then verifies that a new offering cannot be created for the now inactive
-shared service. The duplicate-offering concurrency test likewise observes the new
-gate where the second creator now waits.
+no-op/reactivation, cached entities, rollback and booking preservation. Its final-gate
+race observes the exact blocked PostgreSQL backend before releasing the gate, then
+verifies that a creator cannot add an offering after the service becomes inactive.
+SharedServiceActivationPoolTests uses dedicated real Npgsql pools to verify:
+
+- deactivation and subsequent connection reuse with Max Pool Size=1;
+- two requests completing with Max Pool Size=2 after the waiting request occupies
+  the second connection at the real service gate;
+- creation during publication with a one-connection pool, followed by a membership
+  recheck and exactly one invalidation for each original/newly linked employee.
+
+The duplicate-offering concurrency test still observes the service gate where the
+second creator waits. No A/C/D schema or coordination implementation changes are needed.
 
 ## HTTP and Telegram controls
 
@@ -120,18 +141,19 @@ As a sensitivity check, temporarily omitting B's two version-publication calls
 made both deactivate/reactivate tests fail because stale bookings were accepted.
 The source files were restored before the final successful suite.
 
-Validation on 2026-11-26, feature/erik-catalog-activation:
+Validation on 2026-11-29, feature/erik-catalog-activation, including development e44bb32:
 
 ```sh
 dotnet test AppointmentBooking.sln -c Release --nologo
 ```
 
-731 tests passed: 170 unit and 561 integration, zero failures or skipped tests.
+734 tests passed: 170 unit and 564 integration, zero failures or skipped tests.
 PostgreSQL tests used containers; Telegram tests used fake delivery.
 
 ## Remaining acceptance
 
-Live Telegram smoke testing and team review remain outstanding. This branch includes
-PR #33's offering-terms work; that PR was still open at verification time. The
-separate schedule-rollback block is not included in this branch's test count.
+Live Telegram smoke testing and team review of PR #34 remain outstanding.
+PR #33 is merged. The separate schedule-rollback block is not included in this
+branch's test count. The pool fix consumes A/C's existing coordination contract;
+Aren can review the new publication order without changes to that implementation.
 No A/C/D implementation or schema changes are part of these services or adapters.

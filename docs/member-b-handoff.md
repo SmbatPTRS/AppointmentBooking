@@ -1,6 +1,6 @@
 # Member B handoff
 
-Updated 2026-11-26. This branch includes catalogue, schedule and availability
+Updated 2026-11-29. This branch includes catalogue, schedule and availability
 services with HTTP/Telegram adapters and automated integration acceptance.
 Team review and live Telegram acceptance remain open.
 
@@ -23,8 +23,10 @@ Team review and live Telegram acceptance remain open.
   before the employee lock so shared deactivation cannot miss a new link.
 - Shared-service and individual-offering activation are implemented through HTTP
   and Telegram. Deactivation uses the existing independently committed staff
-  versions before waiting for employee locks; shared changes use a stable membership
-  gate and ordered locks. Reactivation does not increment versions or cascade flags.
+  versions before waiting for employee locks; shared changes recheck membership
+  under the service gate after independent publication through the same scoped
+  context, avoiding a second pooled connection. The final gated pass takes ordered
+  employee locks. Reactivation does not increment versions or cascade flags.
   Explicit Telegram confirmations and saved replies cannot replay an old mutation
   after a newer HTTP change. See member-b-catalog-activation.md.
 
@@ -54,11 +56,11 @@ Team review and live Telegram acceptance remain open.
 ## Verification and limits
 
 `dotnet test AppointmentBooking.sln -c Release --nologo`:
-170 unit tests and 561 integration cases passed on 2026-11-26
-on feature/erik-catalog-activation (731 total, zero failures or skipped tests).
-The branch includes PR #33's offering-terms head 9325b5b, which was still open
-at verification time, on development dc99ce1. That base includes schedule channel
-acceptance, Task 06 setup checks and Task 23 delivery tests.
+170 unit tests and 564 integration cases passed on 2026-11-29
+on feature/erik-catalog-activation (734 total, zero failures or skipped tests).
+PR #33's offering terms are merged. The current working tree integrates development
+e44bb32, including D's deployment/CI and management-menu updates, with B's PR #34
+pool fix. The same tree was used for the full successful suite.
 
 OfferingTermsServiceTests covers access, numeric limits, duplicate pairs, missing
 resources, snapshots and stale tracked state. OfferingTermsEndpointsTests adds
@@ -73,7 +75,10 @@ independent flags, version scope, stale tracked state, rollback, confirmation an
 safe reply retries. Six joint real-booking cases exercise publication before a
 waiting employee lock, a booking already holding final coordination locks, and
 an old confirmation spanning deactivation/reactivation. Both shared-service and
-individual-offering paths are covered. See member-b-catalog-activation.md.
+individual-offering paths are covered. Three additional pool regressions cover
+Max Pool Size=1, a two-connection pool occupied by a gate waiter, and creation of
+a new link while the gate is released for publication. The new link receives an
+independent invalidation before the final status write. See member-b-catalog-activation.md.
 
 The merged cross-channel schedule block adds 41 cases; see
 member-b-schedule-channel-acceptance.md for its matrix, commands and limits.
@@ -98,16 +103,16 @@ authorization implementation is supplied.
 
 ## Remaining work
 
-- Team review and integration of this activation branch and its PR #33 dependency.
-  A reviews catalogue/schedule invariants; C additionally reviews lock/version
-  boundaries. Existing coordination contracts have been implemented and tested;
-  no unanswered contract question blocks the activation code.
+- Team review and integration of PR #34, including its pool-dependency fix.
+  A reviews catalogue/schedule invariants; C/Aren additionally reviews lock/version
+  boundaries. The fix uses the existing coordination methods and changes no A/C
+  implementation. PR #33 is already merged.
 - Live Telegram smoke tests for catalogue creation/rename, offering terms/status,
   schedules and customer-visible availability. Fake-delivery tests do not verify
   real bot configuration or network delivery.
 - The separate schedule-rollback test block is saved on
   feature/erik-schedule-rollback at c4ed4bf and is not integrated here. Its coverage
-  is not included in the 731-test result; preserve it for a deliberate follow-up.
+  is not included in the 734-test result; preserve it for a deliberate follow-up.
 
 ## Shared ownership
 

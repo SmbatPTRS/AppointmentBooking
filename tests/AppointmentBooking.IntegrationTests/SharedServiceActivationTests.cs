@@ -245,10 +245,11 @@ public sealed class SharedServiceActivationTests(PostgresFixture fixture)
             var attempt = Interlocked.Increment(ref gate.Attempts);
             await db.Database.OpenConnectionAsync(ct);
             var pid = ((NpgsqlConnection)db.Database.GetDbConnection()).ProcessID;
-            if (attempt == 2) gate.Waiter.TrySetResult(pid);
+            if (attempt == 3) gate.Waiter.TrySetResult(pid);
             await new PostgresCatalogServiceLock(db).AcquireAsync(serviceId, ct);
-            if (attempt == 1)
+            if (attempt == 2)
             {
+                // Hold the final gate, after the first pass published all known versions.
                 gate.Held.TrySetResult(pid);
                 await gate.Release.Task.WaitAsync(ct);
             }
@@ -258,7 +259,7 @@ public sealed class SharedServiceActivationTests(PostgresFixture fixture)
     private static SharedServiceActivationService Service(IServiceProvider provider, IUnitOfWork? unit = null) => new(
         provider.GetRequiredService<ICatalogRepository>(), provider.GetRequiredService<IAccessService>(),
         unit ?? provider.GetRequiredService<IUnitOfWork>(), provider.GetRequiredService<IStaffOperationLock>(),
-        provider.GetRequiredService<IServiceScopeFactory>(), provider.GetRequiredService<ICatalogServiceLock>());
+        provider.GetRequiredService<IBookingCoordinationRepository>(), provider.GetRequiredService<ICatalogServiceLock>());
 
     private async Task<Setup> Seed()
     {
