@@ -1,54 +1,109 @@
 # AppointmentBooking
 
-A university team project for one business: employees offer services with individual
-prices/durations; clients find available times, book and cancel through Telegram or
-an HTTP API. Owner and employee operations use shared application permission checks.
+AppointmentBooking is a university team project for managing appointments at a single business. Clients find available times, book appointments, and cancel bookings in Telegram. Staff manage their offerings and schedules, and the owner manages the business, employees, and shared service catalogue. An ASP.NET Core API exposes these workflows through Swagger.
 
-## Current status
+## Features
 
-Implemented: shared entities/mappings, API-key identity, staff/business management
-through HTTP and Telegram, scheduling, availability, booking lifecycle and polling.
-Catalogue browsing, owner service creation/rename, and protected offering inspection
-are available through HTTP and Telegram. Offering creation and price/duration editing
-are also integrated. Service and offering activation controls remain B work. Webhook is deferred. The Task 24 workflow runs unit and PostgreSQL
-integration tests; its first GitHub run is pending publication.
+| Role | What they can do |
+| --- | --- |
+| Client | Browse employees and services, see available times, book an appointment, and view or cancel their own bookings. |
+| Employee | Manage their offerings, display name, working hours, breaks, and days off. View their appointments and mark them complete after they end. |
+| Owner | Manage business settings, staff profiles, shared services, and employee offerings. Activate or deactivate staff, services, and offerings. |
+
+Employees can offer the same service at different prices and durations. Each booking preserves the price and duration confirmed by the client. PostgreSQL prevents overlapping confirmed bookings for the same employee and enforces a unique request ID per client so a retry cannot create a second booking.
 
 ## Quick start
 
-Follow [setup and deployment](docs/setup-and-deployment.md) to configure PostgreSQL,
-restore/build, apply committed migrations, run the explicit business-settings seed,
-and start the API/bot. Normal startup does not create the schema or seed settings.
-.NET 8 is required; integration tests use disposable Docker PostgreSQL containers.
+**Prerequisites:** .NET 8 SDK (8.0.400 or later in the .NET 8 series), Docker with Compose v2, and a Telegram bot token if you want to run the bot.
 
-For the verified Task 06 results and remaining release dependencies, use the
-[release checklist](docs/task06-release-checklist.md). A passing local suite does not
-establish live Telegram, deployment or teammate approval.
+### 1. Configure and start PostgreSQL
 
-## Structure and ownership
+From the repository root, copy the example configuration if you don't already have a local `.env`.
 
-- Domain: entities/enums.
-- Application: business services, permission checks, DTOs and persistence contracts.
-- Infrastructure: EF Core/PostgreSQL, repository implementations, locks and clock.
-- Api: HTTP endpoints, identity adapters, Telegram transports/handlers and composition.
-- UnitTests/IntegrationTests: logic tests and real PostgreSQL/API/transport tests.
+```bash
+cp src/AppointmentBooking.Api/.env.example src/AppointmentBooking.Api/.env
+```
 
-A: foundation, identity, staff/settings, integration coordination.
-B: catalogue, schedules, availability.
-C: booking lifecycle, transactions, PostgreSQL consistency.
-D: Telegram infrastructure, transport, navigation and deployment.
-Each owner implements their own feature screens and tests. A coordinates migrations.
-AppDbContext implements IUnitOfWork; there is no separate forwarding UnitOfWork class.
+In `src/AppointmentBooking.Api/.env`, set the same database password in `POSTGRES_PASSWORD` and `ConnectionStrings__DefaultConnection`. Keep `Telegram__Enabled=false` while setting up the database. Keep the `.env` file out of Git.
+
+```bash
+docker compose --env-file src/AppointmentBooking.Api/.env up -d --wait postgres
+dotnet tool restore
+dotnet restore AppointmentBooking.sln
+```
+
+### 2. Apply migrations and seed the business
+
+From the repository root:
+
+```bash
+cd src/AppointmentBooking.Api
+ASPNETCORE_ENVIRONMENT=Development dotnet ef database update \
+  --project ../AppointmentBooking.Infrastructure --startup-project .
+ASPNETCORE_ENVIRONMENT=Development dotnet run --no-launch-profile -- \
+  --seed-business-settings \
+  --Seed:DisplayName="Appointment Studio" \
+  --Seed:StaffLabel="Employee" \
+  --Seed:TimeZoneId="Asia/Yerevan" \
+  --Seed:CurrencyCode="AMD"
+```
+
+Run migrations and the seed command explicitly on a fresh database. You can rerun the seed command safely because it preserves existing settings.
+
+### 3. Run the API and Telegram bot
+
+From `src/AppointmentBooking.Api`:
+
+```bash
+dotnet run --launch-profile http
+```
+
+Open [Swagger](http://localhost:5080/swagger/index.html), [API health](http://localhost:5080/health), or [database health](http://localhost:5080/health/db).
+
+To enable the bot, set `Telegram__BotToken` and `Owner__TelegramUserId` in `.env`, set `Telegram__Enabled=true` and `Telegram__Mode=Polling`, then restart the API. Run one poller per bot token. Have the owner, employee, and client accounts each send `/start` to register in the current database.
+
+### 4. Authorize in Swagger
+
+Add a key and the numeric Telegram ID of a registered user to `.env`. Use the owner's ID to test changes to business settings.
+
+```dotenv
+ApiAccess__Keys__0__Key=replace_with_a_long_random_key
+ApiAccess__Keys__0__TelegramUserId=123456789
+```
+
+Restart the API, open Swagger, choose **Authorize**, and paste the key into **ApiKey**. Swagger sends it in the `X-Api-Key` header. Try `GET /api/business-settings` to check the setup. Use separate indexed key entries for different roles.
+
+## Demo walkthrough
+
+1. As the owner, add a registered employee in **Staff management** and create a service under **Shared services**.
+2. Create an **Offering** for that employee and set its price and duration. As the employee, configure working hours under **Schedule**.
+3. As a client, choose **Book an appointment**, pick an available slot, and confirm. Use **My bookings** to cancel and verify that the slot becomes available again.
+4. As the employee, use **Staff appointments** to view bookings. Check that an appointment can only be completed after its end time.
+
+## Project layout
+
+| Project | Responsibility |
+| --- | --- |
+| `AppointmentBooking.Domain` | Entities and booking status rules |
+| `AppointmentBooking.Application` | Use cases, permissions, DTOs, and persistence contracts |
+| `AppointmentBooking.Infrastructure` | EF Core mappings, migrations, and PostgreSQL repositories and locking |
+| `AppointmentBooking.Api` | HTTP endpoints, Swagger, API-key authentication, and Telegram polling |
+| `tests/` | Unit and PostgreSQL integration tests |
+
+## Tests
+
+From the repository root:
+
+```bash
+dotnet test AppointmentBooking.sln --configuration Release
+```
+
+Integration tests use Testcontainers to start disposable PostgreSQL databases. GitHub Actions runs unit and integration tests in separate jobs.
 
 ## Documentation
 
-- [Architecture](docs/architecture.md)
-- [Shared contracts and Task 01 handoff](docs/shared-contracts.md)
-- [Business rules](docs/business-rules.md)
-- [Database model](docs/database.dbml)
-- [API and bot flows](docs/api-and-bot-flows.md)
 - [Setup and deployment](docs/setup-and-deployment.md)
-- [Acceptance criteria](docs/acceptance-tests.md)
-- [Shared Telegram navigation and feature handoff](docs/telegram-navigation.md)
-
-- [Task 06 permission evidence](docs/task06-permission-acceptance.md)
-- [Task 06 settings/booking evidence](docs/task06-settings-booking-acceptance.md)
+- [Architecture](docs/architecture.md) and [database model](docs/database.dbml)
+- [Business rules](docs/business-rules.md) and [access contract](docs/access-contract.md)
+- [HTTP endpoints and Telegram flows](docs/api-and-bot-flows.md)
+- [Acceptance tests](docs/acceptance-tests.md)
