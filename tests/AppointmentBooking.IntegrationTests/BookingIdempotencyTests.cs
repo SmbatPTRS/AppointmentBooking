@@ -126,25 +126,61 @@ public sealed class BookingIdempotencyTests(PostgresFixture fixture)
     {
         await using var seed = await BookingTestSetup.CreateAsync(fixture);
         var created = await seed.CreateBookingAsync(seed.Request);
-        await using var db = fixture.CreateContext();
-        var originalOffering = await db.StaffServices.SingleAsync(x => x.Id == seed.Request.StaffServiceId);
-        var staff = await db.StaffMembers.SingleAsync(x => x.Id == originalOffering.StaffMemberId);
-        var otherUser = new User(8_100_000_000 + Random.Shared.NextInt64(1_000_000), "Other employee", null,
-            DateTime.UtcNow);
-        var otherStaff = new StaffMember(otherUser.Id, "Other staff");
-        var otherOffering = new StaffService(otherStaff.Id, originalOffering.ServiceId, 25m, 30);
-        db.AddRange(otherUser, otherStaff, otherOffering, new BookingCoordination(otherStaff),
-            new WorkingHours(otherStaff.Id, new TimeOnly(9, 0), new TimeOnly(17, 0)));
-        await db.SaveChangesAsync();
+        var otherRequest = await CreateRequestForAnotherEmployeeAsync(seed.Request);
 
-        var conflict = await Assert.ThrowsAsync<AppException>(() => seed.CreateBookingAsync(seed.Request with
-        {
-            StaffServiceId = otherOffering.Id
-        }));
+        var conflict = await Assert.ThrowsAsync<AppException>(() => seed.CreateBookingAsync(otherRequest));
 
         Assert.Equal(ErrorCodes.RequestIdConflict, conflict.Code);
+        await using var db = fixture.CreateContext();
         Assert.Equal(created.Id, await db.Bookings.Where(b => b.ClientUserId == seed.Client.Id)
             .Select(b => b.Id).SingleAsync());
+    }
+
+    [Fact]
+    public async Task ConcurrentRequestsForDifferentEmployeesWithTheSameRequestIdPersistOneBooking()
+    {
+        var bothReadyForFinalLock = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finalLockAttempts = 0;
+        await using var seed = await BookingTestSetup.CreateAsync(fixture, services =>
+        {
+            services.AddScoped<IBookingCoordinationRepository>(provider =>
+                new SynchronizedBookingCoordination(
+                    new BookingCoordinationRepository(provider.GetRequiredService<AppDbContext>()), async ct =>
+                    {
+                        if (Interlocked.Increment(ref finalLockAttempts) == 2)
+                            bothReadyForFinalLock.SetResult();
+
+                        await bothReadyForFinalLock.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+                    }));
+        });
+        var otherRequest = await CreateRequestForAnotherEmployeeAsync(seed.Request);
+
+        async Task<(CreateBookingRequest Request, BookingDto? Booking, Exception? Error)> SubmitAsync(
+            CreateBookingRequest request)
+        {
+            BookingDto? booking = null;
+            var error = await Record.ExceptionAsync(async () => { booking = await seed.CreateBookingAsync(request); });
+            return (request, booking, error);
+        }
+
+        var results = await Task.WhenAll(SubmitAsync(seed.Request), SubmitAsync(otherRequest));
+
+        Assert.Equal(2, finalLockAttempts);
+        var winner = Assert.Single(results, result => result.Error is null);
+        var loser = Assert.Single(results, result => result.Error is not null);
+        var conflict = Assert.IsType<AppException>(loser.Error);
+        Assert.Equal(ErrorCodes.RequestIdConflict, conflict.Code);
+        Assert.NotNull(winner.Booking);
+
+        Assert.Equal(winner.Booking, await seed.CreateBookingAsync(winner.Request));
+        Assert.Equal(2, finalLockAttempts);
+        await using var db = fixture.CreateContext();
+        fixture.AssertRealPostgres(db);
+        var stored = Assert.Single(await db.Bookings.Where(booking => booking.ClientUserId == seed.Client.Id)
+            .ToListAsync());
+        Assert.Equal(seed.Request.RequestId, stored.RequestId);
+        Assert.Equal(winner.Booking.Id, stored.Id);
+        Assert.Equal(winner.Request.StaffServiceId, stored.StaffServiceId);
     }
 
     [Fact]
@@ -165,6 +201,44 @@ public sealed class BookingIdempotencyTests(PostgresFixture fixture)
         Assert.Equal(BookingStatus.Cancelled, retried.Status);
         await using var verification = fixture.CreateContext();
         Assert.Single(await verification.Bookings.Where(b => b.ClientUserId == seed.Client.Id).ToListAsync());
+    }
+
+    private async Task<CreateBookingRequest> CreateRequestForAnotherEmployeeAsync(CreateBookingRequest request)
+    {
+        await using var db = fixture.CreateContext();
+        var originalOffering = await db.StaffServices.SingleAsync(x => x.Id == request.StaffServiceId);
+        var otherUser = new User(8_100_000_000 + Random.Shared.NextInt64(1_000_000), "Other employee", null,
+            DateTime.UtcNow);
+        var otherStaff = new StaffMember(otherUser.Id, "Other staff");
+        var otherOffering = new StaffService(otherStaff.Id, originalOffering.ServiceId, 25m, 30);
+        db.AddRange(otherUser, otherStaff, otherOffering, new BookingCoordination(otherStaff),
+            new WorkingHours(otherStaff.Id, new TimeOnly(9, 0), new TimeOnly(17, 0)));
+        await db.SaveChangesAsync();
+
+        return request with { StaffServiceId = otherOffering.Id };
+    }
+
+    private sealed class SynchronizedBookingCoordination(
+        BookingCoordinationRepository repository, Func<CancellationToken, Task> waitForBothRequests)
+        : IBookingCoordinationRepository
+    {
+        public Task<BookingCoordinationVersions> ReadVersionsAsync(Guid staffMemberId, CancellationToken ct) =>
+            repository.ReadVersionsAsync(staffMemberId, ct);
+
+        public async Task<BookingCoordinationVersions> LockAndReadVersionsAsync(Guid staffMemberId, CancellationToken ct)
+        {
+            // Both requests have passed the duplicate checks. Neither holds the shared business row yet.
+            await waitForBothRequests(ct);
+            return await repository.LockAndReadVersionsAsync(staffMemberId, ct);
+        }
+
+        public Task IncrementStaffVersionAsync(Guid staffMemberId, CancellationToken ct) =>
+            repository.IncrementStaffVersionAsync(staffMemberId, ct);
+
+        public Task IncrementBusinessVersionAsync(CancellationToken ct) =>
+            repository.IncrementBusinessVersionAsync(ct);
+
+        public Task LockBusinessAsync(CancellationToken ct) => repository.LockBusinessAsync(ct);
     }
 }
 
